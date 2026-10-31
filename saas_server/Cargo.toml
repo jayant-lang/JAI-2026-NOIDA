@@ -1,0 +1,8 @@
+[package]
+name = "saas_server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+openssl = "0.10.75"
+serde_json = "1.0.149"

@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Patch Agent Dashboard</title>
+  <style>
+    :root {
+      --bg: #f4f1eb;
+      --panel: #fffdf9;
+      --ink: #17252f;
+      --muted: #5d6b73;
+      --accent: #d35400;
+      --ok: #0f8f5f;
+      --warn: #b45f06;
+      --border: #e4dbcf;
+    }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      color: var(--ink);
+      background: radial-gradient(circle at 20% 10%, #fff5e8 0%, var(--bg) 42%, #ece6de 100%);
+    }
+    .wrap {
+      max-width: 1100px;
+      margin: 24px auto;
+      padding: 0 16px 24px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 14px;
+      box-shadow: 0 8px 24px rgba(23, 37, 47, 0.06);
+    }
+    .main {
+      display: flex;
+      gap: 18px;
+      align-items: flex-start;
+    }
+    .main-left {
+      flex: 1 1 65%;
+    }
+    .main-right {
+      width: 360px;
+      flex: 0 0 360px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 26px;
+      letter-spacing: 0.3px;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    input, button, select {
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      padding: 10px 12px;
+      font-size: 14px;
+    }
+    input, select {
+      min-width: 220px;
+      background: #fff;
+      color: var(--ink);
+    }
+    button {
+      background: var(--accent);
+      color: white;
+      border: none;
+      cursor: pointer;
+    }
+    button.alt {
+      background: #1f6a8f;
+    }
+    button:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      font-size: 14px;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    .tag-ok { color: var(--ok); font-weight: 600; }
+    .tag-warn { color: var(--warn); font-weight: 600; }
+    .muted { color: var(--muted); }
+    .terminal {
+      background: #121820;
+      color: #d6e2f0;
+      border-radius: 10px;
+      padding: 10px;
+      font-family: 'Courier New', monospace;
+      font-size: 13px;
+      max-height: 400px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      border: 1px solid #0f2740;
+      line-height: 1.4;
+    }
+    .terminal-line { margin: 4px 0; opacity: 0.95; }
+    .terminal-time { color: #4fc3f7; }
+    .notification {
+      position: fixed;
+      top: 20px;
+      right: 20px;
+      background: linear-gradient(135deg, #ff6b35 0%, #ff8a65 100%);
+      color: white;
+      padding: 20px;
+      border-radius: 10px;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+      z-index: 1000;
+      min-width: 320px;
+      max-width: 450px;
+    }
+    .notification h3 { margin: 0 0 10px 0; font-size: 16px; }
+    .notification p { margin: 6px 0; font-size: 13px; }
+    .notification-buttons {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+      flex-wrap: wrap;
+    }
+    .notification button {
+      padding: 8px 12px;
+      font-size: 12px;
+      border-radius: 6px;
+      background: rgba(255,255,255,0.2);
+      border: 1px solid rgba(255,255,255,0.4);
+      color: white;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .notification button:hover { background: rgba(255,255,255,0.3); }
+    .countdown { color: #ffeb3b; font-weight: bold; font-size: 14px; text-align: center; }
+    .filter { margin: 8px 0; display:flex; gap:8px; align-items:center }
+    .filter select { min-width:160px }
+    pre {
+      background: #f9f6f0;
+      border-radius: 6px;
+      padding: 8px;
+      overflow: auto;
+      max-height: 200px;
+    }
+    @media (max-width: 760px) {
+      .row { flex-direction: column; align-items: stretch; }
+      input, select { min-width: 0; width: 100%; }
+      button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Patch Agent Dashboard</h1>
+      <p class="muted">Control the agent from here with one-click actions.</p>
+      <div class="row">
+        <input id="agentUrl" value="http://127.0.0.1:9090" placeholder="Agent URL" />
+        <input id="backendUrl" value="http://127.0.0.1:8080" placeholder="Backend URL" />
+        <button id="saveCfg" class="alt">Save Backend URL</button>
+        <button id="scanBtn">Scan Packages</button>
+        <button id="loadBtn" class="alt">Refresh List</button>
+      </div>
+      <p id="status" class="muted"></p>
+    </div>
+
+    <div class="card">
+      <h2>Package Controls</h2>
+      <div class="row">
+        <select id="selectedPackage"></select>
+        <button id="loadVersions" class="alt">Load Versions</button>
+        <button id="upgradeLatest">Upgrade</button>
+      </div>
+      <div class="row">
+        <select id="versionSelect"></select>
+        <button id="applySelected" class="alt">Apply Version</button>
+      </div>
+    </div>
+
+    <div class="main">
+      <div class="main-left">
+        <div class="card">
+          <h2>Packages</h2>
+          <div class="filter">
+            <label class="muted">Show:</label>
+            <select id="statusFilter">
+              <option value="all">All</option>
+              <option value="up-to-date">Up-to-date</option>
+              <option value="update-available">Update available</option>
+            </select>
+            <button id="filterRefresh" class="alt">Refresh List</button>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Installed</th>
+                <th>Candidate</th>
+                <th>Status</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="packagesBody"></tbody>
+          </table>
+          <div class="filter" style="justify-content: space-between; margin-top: 10px;">
+            <div class="muted" id="pageInfo">Page 1 / 1</div>
+            <div style="display:flex; gap:8px;">
+              <button id="prevPage" class="alt">Prev</button>
+              <button id="nextPage" class="alt">Next</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="main-right">
+        <div class="card">
+          <h2>Logs</h2>
+          <div style="display:flex;gap:8px;margin-bottom:8px;">
+            <button id="clearLogs">Clear</button>
+          </div>
+          <div id="logsOut" class="terminal">[loading...]</div>
+        </div>
+
+        <div class="card">
+          <h2>Backups Metadata</h2>
+          <button id="loadBackups" class="alt">Load Backups</button>
+          <pre id="backupsOut">[]</pre>
+        </div>
+      </div>
+    </div>
+    <div id="notificationBox"></div>
+  </div>
+
+  <script>
+    const byId = (id) => document.getElementById(id);
+    const statusEl = byId("status");
+    let packagesCache = [];
+    let currentPage = 1;
+    const pageSize = 10;
+
+    function setDefaultEndpointsFromHost() {
+      const host = window.location.hostname || "127.0.0.1";
+      byId("agentUrl").value = `http://${host}:9090`;
+      byId("backendUrl").value = `http://${host}:8080`;
+    }
+
+    function setStatus(msg, isError) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isError ? "#b00020" : "#5d6b73";
+    }
+
+    function agentUrl() {
+      return byId("agentUrl").value.trim().replace(/\/$/, "");
+    }
+
+    function backendUrl() {
+      return byId("backendUrl").value.trim().replace(/\/$/, "");
+    }
+
+    async function saveConfig() {
+      setStatus("Saving backend URL into agent...", false);
+      const res = await fetch(agentUrl() + "/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backend_url: backendUrl() })
+      });
+      const data = await res.json();
+      if (data.status !== "ok") throw new Error(data.message || "save failed");
+      setStatus("Backend URL configured.", false);
+    }
+
+    async function scanPackages() {
+      setStatus("Running package scan...", false);
+      const res = await fetch(agentUrl() + "/scan", { method: "POST" });
+      const data = await res.json();
+      if (data.status !== "ok") throw new Error(data.message || "scan failed");
+      setStatus("Scan complete: " + data.packages_scanned + " packages", false);
+      await loadPackages();
+      await loadVersionsForSelected();
+    }
+
+    async function refreshInventory() {
+      const scanRes = await fetch(agentUrl() + "/scan", { method: "POST" });
+      const scanData = await scanRes.json();
+      if (scanData.status !== "ok") throw new Error(scanData.message || "scan failed");
+      await loadPackages();
+      await loadVersionsForSelected();
+      await loadLogs();
+      setStatus("Inventory refreshed: " + scanData.packages_scanned + " packages", false);
+      await checkRebootRequired();
+    }
+
+    async function loadPackages() {
+      const res = await fetch(agentUrl() + "/packages");
+      const data = await res.json();
+      if (data.status !== "ok") throw new Error(data.message || "load packages failed");
+      packagesCache = Array.isArray(data.packages) ? data.packages : [];
+
+      const packageSelect = byId("selectedPackage");
+      const prev = packageSelect.value;
+      packageSelect.innerHTML = "";
+      for (const p of packagesCache) {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.name + " (" + p.version + ")";
+        packageSelect.appendChild(opt);
+      }
+      if (prev && packagesCache.some((p) => p.name === prev)) {
+        packageSelect.value = prev;
+      }
+
+      renderPackages();
+    }
+
+    function renderPackages() {
+      const body = byId("packagesBody");
+      body.innerHTML = "";
+      const filter = byId("statusFilter").value;
+      const list = packagesCache.filter(p => filter === "all" ? true : p.status === filter);
+
+      const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+      if (currentPage > totalPages) currentPage = totalPages;
+      const start = (currentPage - 1) * pageSize;
+      const pageItems = list.slice(start, start + pageSize);
+
+      for (const p of pageItems) {
+        const tr = document.createElement("tr");
+        const statusClass = p.update_available ? "tag-warn" : "tag-ok";
+        tr.innerHTML =
+          "<td>" + p.name + "</td>" +
+          "<td>" + p.version + "</td>" +
+          "<td>" + (p.candidate_version || "-") + "</td>" +
+          "<td class='" + statusClass + "'>" + p.status + "</td>" +
+          "<td><button data-pkg='" + p.name + "'>Select</button></td>";
+        body.appendChild(tr);
+      }
+
+      for (const btn of body.querySelectorAll("button[data-pkg]")) {
+        btn.addEventListener("click", async (e) => {
+          const pkg = e.target.getAttribute("data-pkg");
+          if (!pkg) return;
+          byId("selectedPackage").value = pkg;
+          await loadVersionsForSelected();
+          setStatus("Selected package: " + pkg, false);
+        });
+      }
+
+      byId("pageInfo").textContent = "Page " + currentPage + " / " + totalPages + " (" + list.length + " packages)";
+      byId("prevPage").disabled = currentPage <= 1;
+      byId("nextPage").disabled = currentPage >= totalPages;
+      setStatus("Displaying " + pageItems.length + " of " + list.length + " packages", false);
+    }
+
+    async function loadVersionsForSelected() {
+      const pkg = byId("selectedPackage").value;
+      if (!pkg) {
+        byId("versionSelect").innerHTML = "";
+        return;
+      }
+
+      const res = await fetch(agentUrl() + "/package/versions?name=" + encodeURIComponent(pkg));
+      const data = await res.json();
+      if (data.status !== "ok") throw new Error(data.message || "failed to load versions");
+
+      const versions = Array.isArray(data.versions) ? data.versions : [];
+      const select = byId("versionSelect");
+      select.innerHTML = "";
+
+      for (const v of versions) {
+        const opt = document.createElement("option");
+        opt.value = v;
+        const installedTag = data.installed_version === v ? " (installed)" : "";
+        opt.textContent = v + installedTag;
+        select.appendChild(opt);
+      }
+
+      setStatus("Loaded " + versions.length + " versions for " + pkg, false);
+    }
+
+    async function upgradeSelectedPackage() {
+      const pkg = byId("selectedPackage").value;
+      if (!pkg) {
+        setStatus("Select a package first.", true);
+        return;
+      }
+
+      setStatus("Pushing one-click upgrade for " + pkg + " ...", false);
+      const res = await fetch(agentUrl() + "/packages/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: pkg })
+      });
+      await res.json();
+      setStatus("Upgrade command pushed for " + pkg, false);
+      await loadPackages();
+      await loadVersionsForSelected();
+      await loadLogs();
+      await checkRebootRequired();
+    }
+
+    async function applySelectedVersion() {
+      const pkg = byId("selectedPackage").value;
+      const version = byId("versionSelect").value;
+      if (!pkg || !version) {
+        setStatus("Select package and version first.", true);
+        return;
+      }
+
+      const current = packagesCache.find((p) => p.name === pkg);
+      const action = current && current.version === version ? "reinstall" : "change-version";
+
+      setStatus("Pushing " + action + " for " + pkg + " -> " + version + " ...", false);
+      const res = await fetch(agentUrl() + "/packages/change-version", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: pkg, version, action })
+      });
+      await res.json();
+      setStatus("Version command pushed for " + pkg, false);
+      await loadPackages();
+      await loadVersionsForSelected();
+      await loadLogs();
+      await checkRebootRequired();
+    }
+
+    async function loadBackups() {
+      const res = await fetch(backendUrl() + "/api/backups");
+      const data = await res.json();
+      byId("backupsOut").textContent = JSON.stringify(data, null, 2);
+    }
+
+    async function loadLogs() {
+      const res = await fetch(agentUrl() + "/logs");
+      const data = await res.json();
+      const logsDiv = byId("logsOut");
+      logsDiv.innerHTML = "";
+      
+      if (!data.logs || data.logs.length === 0) {
+        logsDiv.textContent = "[no logs yet]";
+        return;
+      }
+      
+      data.logs.forEach((log) => {
+        const line = document.createElement("div");
+        line.className = "terminal-line";
+        const shortOut = log.out && log.out.length > 100 ? log.out.substring(0, 100) + "..." : log.out;
+        line.innerHTML = `<span class="terminal-time">[${log.time}]</span> $ ${log.cmd}<br/>  → ${shortOut}`;
+        logsDiv.appendChild(line);
+      });
+      
+      logsDiv.scrollTop = logsDiv.scrollHeight;
+    }
+
+    async function checkRebootRequired() {
+      try {
+        const res = await fetch(agentUrl() + "/reboot-required");
+        const data = await res.json();
+        if (data.status === "ok" && data.reboot_required && data.packages && data.packages.length > 0) {
+          showRebootNotification(data.packages);
+        }
+      } catch (e) {
+        console.log("Reboot check failed:", e);
+      }
+    }
+
+    function showRebootNotification(packages) {
+      const box = byId("notificationBox");
+      const notifId = "notif-" + Date.now();
+      const notif = document.createElement("div");
+      notif.id = notifId;
+      notif.className = "notification";
+      
+      const pkgDisplay = packages.slice(0, 3).join(", ") + (packages.length > 3 ? "..." : "");
+      
+      notif.innerHTML = `
+        <h3>🔄 System Reboot Required</h3>
+        <p>Packages requiring restart:</p>
+        <p style="font-size:12px; opacity:0.9;">${pkgDisplay}</p>
+        <p id="countdown-${notifId}" style="margin:0;"></p>
+        <div class="notification-buttons">
+          <button onclick="dismissNotification('${notifId}'); return false;">Snooze</button>
+          <button onclick="rebootIn('${notifId}', 15); return false;">15 min</button>
+          <button onclick="rebootNow('${notifId}'); return false;">Reboot Now</button>
+        </div>
+      `;
+      
+      box.appendChild(notif);
+    }
+
+    function dismissNotification(notifId) {
+      const elem = document.getElementById(notifId);
+      if (elem) elem.remove();
+      setStatus("Reboot notification snoozed", false);
+    }
+
+    function rebootIn(notifId, minutes) {
+      const elem = document.getElementById(notifId);
+      if (!elem) return;
+      
+      let remaining = minutes * 60;
+      const countdownEl = document.getElementById("countdown-" + notifId);
+      
+      const timer = setInterval(() => {
+        remaining--;
+        const mins = Math.floor(remaining / 60);
+        const secs = remaining % 60;
+        if (countdownEl) {
+          countdownEl.innerHTML = `<div class="countdown">Rebooting in ${mins}:${String(secs).padStart(2,"0")}</div>`;
+        }
+        
+        if (remaining <= 0) {
+          clearInterval(timer);
+          rebootNow(notifId);
+        }
+      }, 1000);
+    }
+
+    async function rebootNow(notifId) {
+      const elem = document.getElementById(notifId);
+      if (elem) elem.remove();
+      setStatus("Initiating system reboot...", false);
+      
+      try {
+        await fetch(agentUrl() + "/execute", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command: "sudo reboot" })
+        });
+      } catch (e) {
+        setStatus("Reboot command sent (system will restart in moments)", false);
+      }
+    }
+
+    byId("saveCfg").addEventListener("click", () => saveConfig().catch((e) => setStatus(e.message, true)));
+    byId("scanBtn").addEventListener("click", () => scanPackages().catch((e) => setStatus(e.message, true)));
+    byId("loadBtn").addEventListener("click", () => refreshInventory().catch((e) => setStatus(e.message, true)));
+    byId("filterRefresh").addEventListener("click", () => refreshInventory().catch((e) => setStatus(e.message, true)));
+    byId("loadVersions").addEventListener("click", () => loadVersionsForSelected().catch((e) => setStatus(e.message, true)));
+    byId("upgradeLatest").addEventListener("click", () => upgradeSelectedPackage().catch((e) => setStatus(e.message, true)));
+    byId("applySelected").addEventListener("click", () => applySelectedVersion().catch((e) => setStatus(e.message, true)));
+    byId("selectedPackage").addEventListener("change", () => loadVersionsForSelected().catch((e) => setStatus(e.message, true)));
+    byId("statusFilter").addEventListener("change", () => { currentPage = 1; renderPackages(); });
+    byId("prevPage").addEventListener("click", () => { if (currentPage > 1) { currentPage -= 1; renderPackages(); } });
+    byId("nextPage").addEventListener("click", () => { currentPage += 1; renderPackages(); });
+    byId("loadBackups").addEventListener("click", () => loadBackups().catch((e) => setStatus(e.message, true)));
+    byId("clearLogs").addEventListener("click", () => { byId("logsOut").textContent = "[logs cleared]"; setStatus("Logs cleared", false); });
+
+    setDefaultEndpointsFromHost();
+
+    refreshInventory()
+      .then(() => loadLogs())
+      .catch((e) => setStatus("Cannot reach agent/backend: " + (e && e.message ? e.message : "check URLs"), true));
+
+    setInterval(() => loadLogs().catch(() => {}), 2000);
+  </script>
+</body>
+</html>

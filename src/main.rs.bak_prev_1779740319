@@ -1,0 +1,593 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, VecDeque};
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct LogEntry {
+    timestamp: String,
+    command: String,
+    output: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct PackageInfo {
+    name: String,
+    version: String,
+    previous_version: Option<String>,
+    candidate_version: Option<String>,
+    update_available: bool,
+    status: String,
+}
+
+#[derive(Clone, Debug)]
+struct AgentConfig {
+    backend_url: String,
+}
+
+struct AgentState {
+    logs: VecDeque<LogEntry>,
+    history: VecDeque<String>,
+    packages: Vec<PackageInfo>,
+    config: AgentConfig,
+}
+
+impl AgentState {
+    fn new() -> Self {
+        AgentState {
+            logs: VecDeque::new(),
+            history: VecDeque::new(),
+            packages: Vec::new(),
+            config: AgentConfig {
+                backend_url: "http://127.0.0.1:8080".to_string(),
+            },
+        }
+    }
+
+    fn add_log(&mut self, command: &str, output: &str) {
+        let timestamp = timestamp_str();
+        let entry = LogEntry {
+            timestamp: timestamp.clone(),
+            command: command.to_string(),
+            output: output.to_string(),
+        };
+        self.logs.push_back(entry);
+        if self.logs.len() > 100 {
+            self.logs.pop_front();
+        }
+        let hist_entry = format!("[{}] {}", timestamp, command);
+        self.history.push_back(hist_entry);
+        if self.history.len() > 100 {
+            self.history.pop_front();
+        }
+    }
+}
+
+fn timestamp_str() -> String {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => {
+            let secs = d.as_secs();
+            let hours = (secs % 86400) / 3600;
+            let mins = (secs % 3600) / 60;
+            let s = secs % 60;
+            format!("{:02}:{:02}:{:02}", hours, mins, s)
+        }
+        Err(_) => "00:00:00".to_string(),
+    }
+}
+
+fn shell_escape_single(input: &str) -> String {
+    input.replace('"', "\\\"")
+}
+
+fn run_command(cmd: &str) -> String {
+    match Command::new("sh").arg("-c").arg(cmd).output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            if stderr.is_empty() {
+                stdout.trim().to_string()
+            } else if stdout.is_empty() {
+                stderr.trim().to_string()
+            } else {
+                format!("{}\n{}", stdout.trim(), stderr.trim())
+            }
+        }
+        Err(e) => format!("Error: {}", e),
+    }
+}
+
+fn detect_reboot_required_packages() -> Vec<String> {
+    let mut reboot_pkgs = Vec::new();
+    let common_reboot_patterns = vec![
+        "linux-image", "linux-headers", "linux-modules",
+        "systemd", "libc6", "openssl", "openssh-server",
+        "grub", "initramfs-tools"
+    ];
+    
+    let output = run_command("dpkg-query -W -f='${Package}\n' 2>/dev/null");
+    let installed_packages: Vec<&str> = output.lines().collect();
+    
+    for pattern in common_reboot_patterns {
+        for pkg in &installed_packages {
+            if pkg.contains(pattern) {
+                reboot_pkgs.push(pkg.to_string());
+            }
+        }
+    }
+    
+    if std::path::Path::new("/var/run/reboot-required").exists() {
+        reboot_pkgs.push("(system-flagged)".to_string());
+    }
+    
+    reboot_pkgs.sort();
+    reboot_pkgs.dedup();
+    reboot_pkgs
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+}
+
+fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
+    let without_scheme = url.strip_prefix("http://")?;
+    let mut parts = without_scheme.splitn(2, '/');
+    let host_port = parts.next()?;
+    let path = format!("/{}", parts.next().unwrap_or(""));
+    let mut hp = host_port.splitn(2, ':');
+    let host = hp.next()?.to_string();
+    let port = hp
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(80);
+    Some((host, port, if path == "/" { "".to_string() } else { path }))
+}
+
+fn http_request(method: &str, base_url: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+    let (host, port, base_path) = parse_http_url(base_url)
+        .ok_or_else(|| "backend_url must be http://host:port".to_string())?;
+    let full_path = format!("{}{}", base_path, path);
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .map_err(|e| format!("connect failed: {}", e))?;
+
+    let payload = body.unwrap_or("");
+    let request = if method == "POST" {
+        format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            full_path,
+            host,
+            payload.len(),
+            payload
+        )
+    } else {
+        format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            full_path, host
+        )
+    };
+
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("write failed: {}", e))?;
+
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| format!("read failed: {}", e))?;
+
+    Ok(resp
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or("")
+        .to_string())
+}
+
+fn get_upgradable_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let output = run_command("apt list --upgradable 2>/dev/null");
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("Listing") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let pkg_name = parts[0].split('/').next().unwrap_or("").trim();
+        let candidate = parts.get(1).map(|s| s.to_string());
+        
+        if !pkg_name.is_empty() && candidate.is_some() {
+            map.insert(pkg_name.to_string(), candidate.unwrap());
+        }
+    }
+    map
+}
+
+fn scan_packages_linux() -> Vec<PackageInfo> {
+    let mut out = Vec::new();
+    let upgradable = get_upgradable_map();
+    let raw = run_command("dpkg-query -W -f='${binary:Package}\t${Version}\n' 2>/dev/null");
+
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        let name = parts.next().unwrap_or("").trim();
+        let version = parts.next().unwrap_or("").trim();
+        if name.is_empty() || version.is_empty() {
+            continue;
+        }
+        
+        let candidate = upgradable.get(name).cloned();
+        let update_available = candidate.is_some();
+        
+        out.push(PackageInfo {
+            name: name.to_string(),
+            version: version.to_string(),
+            previous_version: None,
+            candidate_version: candidate,
+            update_available,
+            status: if update_available {
+                "update-available".to_string()
+            } else {
+                "up-to-date".to_string()
+            },
+        });
+    }
+
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn package_manifest_sha256(package: &str) -> String {
+    let safe = shell_escape_single(package);
+    run_command(&format!(
+        "dpkg -L \"{}\" 2>/dev/null | while read -r f; do [ -f \"$f\" ] && sha256sum \"$f\"; done | sort | sha256sum | awk '{{print $1}}'",
+        safe
+    ))
+    .trim()
+    .to_string()
+}
+
+fn get_installed_version(package: &str) -> String {
+
+    let safe = shell_escape_single(package);
+    run_command(&format!(
+        "dpkg-query -W -f='${{Version}}' \"{}\" 2>/dev/null",
+        safe
+    ))
+    .trim()
+    .to_string()
+}
+
+fn version_gt(a: &str, b: &str) -> bool {
+    let a = shell_escape_single(a);
+    let b = shell_escape_single(b);
+    run_command(&format!("dpkg --compare-versions \"{}\" gt \"{}\" && echo 1 || echo 0", a, b)).trim() == "1"
+}
+
+fn get_available_versions(package: &str, installed: &str, previous: Option<String>) -> Vec<String> {
+    let safe = shell_escape_single(package);
+    let output = run_command(&format!("apt-cache madison \"{}\"", safe));
+    let mut repo_versions = Vec::new();
+
+    for line in output.lines() {
+        let fields: Vec<String> = line.split('|').map(|f| f.trim().to_string()).collect();
+        if fields.len() >= 2 {
+            let v = fields[1].clone();
+            if !v.is_empty() && !repo_versions.contains(&v) {
+                repo_versions.push(v);
+            }
+        }
+    }
+
+    let mut next_higher: Option<String> = None;
+    if !installed.is_empty() {
+        for v in &repo_versions {
+            if version_gt(v, installed) {
+                match &next_higher {
+                    None => next_higher = Some(v.clone()),
+                    Some(cur) => {
+                        if version_gt(cur, v) {
+                            next_higher = Some(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let latest = repo_versions.first().cloned();
+    let mut versions = Vec::new();
+
+    // N (installed)
+    if !installed.is_empty() {
+        versions.push(installed.to_string());
+    }
+    // N-1 (previous tracked)
+    if let Some(prev) = previous {
+        if !prev.is_empty() && !versions.contains(&prev) {
+            versions.push(prev);
+        }
+    }
+    // N+1 (closest higher)
+    if let Some(next) = next_higher {
+        if !versions.contains(&next) {
+            versions.push(next);
+        }
+    }
+    // latest
+    if let Some(lat) = latest {
+        if !versions.contains(&lat) {
+            versions.push(lat);
+        }
+    }
+    // full repo list as fallback
+    for v in repo_versions {
+        if !versions.contains(&v) {
+            versions.push(v);
+        }
+    }
+
+    versions
+}
+
+
+fn fetch_previous_version_from_backups(backend_url: &str, package: &str) -> Option<String> {
+    let path = format!("/api/backups?package={}", package);
+    let body = http_request("GET", backend_url, &path, None).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+
+    if let Some(backup) = value.get("backup") {
+        return backup
+            .get("previous_version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    value
+        .get("backups")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().rev().find(|b| b.get("package").and_then(|v| v.as_str()) == Some(package)))
+        .and_then(|b| b.get("previous_version").and_then(|v| v.as_str()))
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+fn update_package(name: &str) -> Value {
+    let cmd = format!("DEBIAN_FRONTEND=noninteractive apt-get install -y {} 2>&1", shell_escape_single(name));
+    let output = run_command(&cmd);
+    let success = output.contains("Setting up") || output.contains("already the newest version");
+    
+    json!({
+        "status": if success { "ok" } else { "error" },
+        "package": name,
+        "output": output
+    })
+}
+
+fn change_package_version(name: &str, version: &str) -> Value {
+    let pkg_spec = format!("{}={}", name, version);
+    let cmd = format!("DEBIAN_FRONTEND=noninteractive apt-get install -y {} 2>&1", shell_escape_single(&pkg_spec));
+    let output = run_command(&cmd);
+    let success = output.contains("Setting up") || output.contains("already");
+    
+    json!({
+        "status": if success { "ok" } else { "error" },
+        "package": name,
+        "version": version,
+        "output": output
+    })
+}
+
+fn send_json_response(stream: &mut TcpStream, json: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\r\n{}",
+        json.len(),
+        json
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn send_text_response(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {}\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\n\r\n{}",
+        status,
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    value.get(key)?.as_str().map(|s| s.to_string())
+}
+
+fn extract_query_param(path: &str, key: &str) -> Option<String> {
+    let query = path.split('?').nth(1)?;
+    for pair in query.split('&') {
+        let mut kv = pair.splitn(2, '=');
+        let k = kv.next().unwrap_or("");
+        let v = kv.next().unwrap_or("");
+        if k == key {
+            return Some(v.replace("%20", " "));
+        }
+    }
+    None
+}
+
+fn main() {
+    let state = Arc::new(Mutex::new(AgentState::new()));
+    let listener = TcpListener::bind("0.0.0.0:9090")
+        .expect("Failed to bind port 9090");
+    println!("Agent listening on http://localhost:9090");
+
+    for stream in listener.incoming() {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            if let Ok(mut stream) = stream {
+                let mut buf = [0; 8192];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let request_line = req.lines().next().unwrap_or("");
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/");
+
+                    if request_line.starts_with("OPTIONS") {
+                        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes());
+                        return;
+                    }
+
+                    if request_line.contains("GET /health") {
+                        send_json_response(&mut stream, "{\"status\":\"ok\",\"service\":\"agent\"}");
+                    } else if request_line.contains("POST /scan") {
+                        let packages = scan_packages_linux();
+                        let mut st = state.lock().unwrap();
+                        st.packages = packages.clone();
+                        drop(st);
+                        let json = json!({
+                            "status": "ok",
+                            "packages_scanned": packages.len(),
+                            "packages": packages
+                        });
+                        send_json_response(&mut stream, &json.to_string());
+                    } else if request_line.contains("GET /packages") {
+                        let st = state.lock().unwrap();
+                        let packages_json = serde_json::to_string(&st.packages).unwrap_or_default();
+                        let json = format!("{{\"status\":\"ok\",\"packages\":{}}}", packages_json);
+                        send_json_response(&mut stream, &json);
+                                        } else if request_line.contains("GET /package/versions") {
+                        if let Some(name) = extract_query_param(path, "name") {
+                            let installed = get_installed_version(&name);
+                            let previous_version = {
+                                let st = state.lock().unwrap();
+                                st.packages
+                                    .iter()
+                                    .find(|p| p.name == name)
+                                    .and_then(|p| p.previous_version.clone())
+                                    .or_else(|| fetch_previous_version_from_backups(&st.config.backend_url, &name))
+                            };
+                            let versions = get_available_versions(&name, &installed, previous_version.clone());
+                            send_json_response(
+                                &mut stream,
+                                &json!({
+                                    "status": "ok",
+                                    "package": name,
+                                    "installed_version": if installed.is_empty() { Value::Null } else { json!(installed) },
+                                    "previous_version": previous_version,
+                                    "versions": versions
+                                })
+                                .to_string(),
+                            );
+                        } else {
+                            send_json_response(&mut stream, "{\"status\":\"error\",\"message\":\"Missing name query\"}");
+                        }
+} else if request_line.contains("POST /config") {
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        if let Some(backend_url) = extract_json_string(body, "backend_url") {
+                            let mut st = state.lock().unwrap();
+                            st.config.backend_url = backend_url;
+                            drop(st);
+                            send_json_response(&mut stream, "{\"status\":\"ok\",\"message\":\"Config updated\"}");
+                        } else {
+                            send_json_response(&mut stream, "{\"status\":\"error\",\"message\":\"Invalid request\"}");
+                        }
+                    } else if request_line.contains("POST /packages/update") {
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        if let Some(name) = extract_json_string(body, "name") {
+                            let result = update_package(&name);
+                            let mut st = state.lock().unwrap();
+                            let output = result.get("output").and_then(|o| o.as_str()).unwrap_or("").to_string();
+                            st.add_log(&format!("update {}", name), &output);
+                            st.packages = scan_packages_linux();
+                            drop(st);
+                            send_json_response(&mut stream, &result.to_string());
+                        } else {
+                            send_json_response(&mut stream, "{\"status\":\"error\",\"message\":\"No package name\"}");
+                        }
+                    } else if request_line.contains("POST /packages/change-version") {
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        if let (Some(name), Some(version)) = (extract_json_string(body, "name"), extract_json_string(body, "version")) {
+                            let result = change_package_version(&name, &version);
+                            let mut st = state.lock().unwrap();
+                            let output = result.get("output").and_then(|o| o.as_str()).unwrap_or("").to_string();
+                            st.add_log(&format!("change-version {} {}", name, version), &output);
+                            st.packages = scan_packages_linux();
+                            drop(st);
+                            send_json_response(&mut stream, &result.to_string());
+                        } else {
+                            send_json_response(&mut stream, "{\"status\":\"error\",\"message\":\"Missing fields\"}");
+                        }
+                    } else if request_line.contains("POST /execute") {
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                        let cmd = extract_json_string(body, "command").unwrap_or_default();
+
+                        if !cmd.is_empty() {
+                            let output = run_command(&cmd);
+                            let mut st = state.lock().unwrap();
+                            st.add_log(&cmd, &output);
+                            drop(st);
+
+                            let json = format!(
+                                "{{\"status\":\"ok\",\"command\":\"{}\",\"output\":\"{}\"}}",
+                                json_escape(&cmd),
+                                json_escape(&output)
+                            );
+                            send_json_response(&mut stream, &json);
+                        } else {
+                            send_json_response(&mut stream, "{\"status\":\"error\",\"message\":\"No command\"}");
+                        }
+                    } else if request_line.contains("GET /logs") {
+                        let st = state.lock().unwrap();
+                        let logs_json = st.logs
+                            .iter()
+                            .map(|e| {
+                                format!(
+                                    "{{\"time\":\"{}\",\"cmd\":\"{}\",\"out\":\"{}\"}}",
+                                    json_escape(&e.timestamp),
+                                    json_escape(&e.command),
+                                    json_escape(&e.output)
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let json = format!("{{\"logs\":[{}]}}", logs_json);
+                        send_json_response(&mut stream, &json);
+                    } else if request_line.contains("GET /reboot-required") {
+                        let reboot_pkgs = detect_reboot_required_packages();
+                        let pkg_list = reboot_pkgs.iter()
+                            .map(|p| format!("\\\"{}\\\"", json_escape(p)))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let json = format!("{{\"status\":\"ok\",\"reboot_required\":{},\"packages\":[{}]}}", 
+                            !reboot_pkgs.is_empty(), pkg_list);
+                        send_json_response(&mut stream, &json);
+                    } else if request_line.contains("GET /history") {
+                        let st = state.lock().unwrap();
+                        let hist_json = st.history
+                            .iter()
+                            .map(|h| format!("\"{}\"", json_escape(h)))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let json = format!("{{\"history\":[{}]}}", hist_json);
+                        send_json_response(&mut stream, &json);
+                    } else {
+                        send_text_response(&mut stream, "404 Not Found", "Not found");
+                    }
+                }
+            }
+        });
+    }
+}
